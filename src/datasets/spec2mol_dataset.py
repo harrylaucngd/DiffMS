@@ -52,13 +52,10 @@ class Spec2MolDataModule(MolecularDataModule):
         # Redefine splitter s.t. this splits three times and remove subsetting
         split_name, (train, val, test) = data_splitter.get_splits(spectra_mol_pairs)
 
-        # randomly shuffle test set with fixed seed
-        random.seed(42)
-        random.shuffle(test)
-
         ms_datasets = {'train': datasets.SpectraMolDataset(spectra_mol_list=train, featurizer=paired_featurizer, **cfg.dataset),
                     'val': datasets.SpectraMolDataset(spectra_mol_list=val, featurizer=paired_featurizer, **cfg.dataset),
                     'test': datasets.SpectraMolDataset(spectra_mol_list=test, featurizer=paired_featurizer, **cfg.dataset)}
+        
         super().__init__(cfg, ms_datasets)
 
     def train_dataloader(self) -> DataLoader:

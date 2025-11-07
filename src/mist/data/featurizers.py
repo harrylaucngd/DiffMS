@@ -1031,25 +1031,25 @@ class PeakFormula(SpecFeaturizer):
         num_peaks = torch.from_numpy(peak_form_lens).long()
 
         # magma_fps
-        use_magma = np.any([i["magma_aux_loss"] for i in input_list])
-        magma_dict = {}
-        if use_magma:
-            magma_fingerprints = [i["magma_fps"] for i in input_list]
+#         use_magma = np.any([i["magma_aux_loss"] for i in input_list])
+#         magma_dict = {}
+#         if use_magma:
+#             magma_fingerprints = [i["magma_fps"] for i in input_list]
 
-            # fingerprints: Batch x max num peaks x fingerprint dimension
-            for i in range(len(magma_fingerprints)):
-                padded_fp = np.zeros((max_len, magma_fingerprints[0].shape[1]))
-                padded_fp[: magma_fingerprints[i].shape[0], :] = magma_fingerprints[i]
-                magma_fingerprints[i] = padded_fp
+#             # fingerprints: Batch x max num peaks x fingerprint dimension
+#             for i in range(len(magma_fingerprints)):
+#                 padded_fp = np.zeros((max_len, magma_fingerprints[0].shape[1]))
+#                 padded_fp[: magma_fingerprints[i].shape[0], :] = magma_fingerprints[i]
+#                 magma_fingerprints[i] = padded_fp
 
-            magma_fingerprints = np.stack(magma_fingerprints, axis=0)
-            magma_fingerprints = torch.tensor(magma_fingerprints, dtype=torch.float)
-            magma_dict["fingerprints"] = magma_fingerprints
+#             magma_fingerprints = np.stack(magma_fingerprints, axis=0)
+#             magma_fingerprints = torch.tensor(magma_fingerprints, dtype=torch.float)
+#             magma_dict["fingerprints"] = magma_fingerprints
 
-            # Mask for where the spectra doesn't have a peak or has a peak but not a fingerprint
-            fingerprint_sum = magma_fingerprints.sum(2)
-            fingerprint_mask = fingerprint_sum > 0
-            magma_dict["fingerprint_mask"] = fingerprint_mask
+#             # Mask for where the spectra doesn't have a peak or has a peak but not a fingerprint
+#             fingerprint_sum = magma_fingerprints.sum(2)
+#             fingerprint_mask = fingerprint_sum > 0
+#             magma_dict["fingerprint_mask"] = fingerprint_mask
 
         return_dict = {
             "types": type_tensors,
@@ -1061,7 +1061,7 @@ class PeakFormula(SpecFeaturizer):
             "instruments": instrument_tensors,
         }
 
-        return_dict.update(magma_dict)
+        # return_dict.update(magma_dict)
         return return_dict
 
 

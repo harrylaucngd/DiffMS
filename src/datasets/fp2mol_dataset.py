@@ -20,6 +20,7 @@ from src.analysis.rdkit_functions import mol2smiles, build_molecule_with_partial
 from src.datasets.abstract_dataset import AbstractDatasetInfos, MolecularDataModule
 from src.datasets.abstract_dataset import ATOM_TO_VALENCY, ATOM_TO_WEIGHT
 
+
 def to_list(value: Any) -> Sequence:
     if isinstance(value, Sequence) and not isinstance(value, str):
         return value
@@ -121,7 +122,7 @@ valency = [ATOM_TO_VALENCY.get(atom, 0) for atom in atom_decoder]
 # COCONUT: https://zenodo.org/records/13692394
 
 class FP2MolDataset(InMemoryDataset):
-    def __init__(self, stage, root, filter_dataset: bool, transform=None, pre_transform=None, pre_filter=None, morgan_r=2, morgan_nBits=2048, dataset='hmdb'):
+    def __init__(self, stage, root, filter_dataset: bool, transform=None, pre_transform=None, pre_filter=None, morgan_r=2, morgan_nBits=2048, dataset='hmdb', length=None):
         self.stage = stage
         self.atom_decoder = atom_decoder
         self.filter_dataset = filter_dataset
@@ -135,11 +136,15 @@ class FP2MolDataset(InMemoryDataset):
 
         if self.stage == 'train': self.file_idx = 0
         elif self.stage == 'val': self.file_idx = 1
-        elif self.stage == 'test': self.file_idx = 1
+        elif self.stage == 'test': self.file_idx = 1  # original: 1
         else: raise ValueError(f"Invalid stage {self.stage}")
 
         super().__init__(root, None, pre_transform, pre_filter)
-        self.data, self.slices = torch.load(self.processed_paths[self.file_idx])
+        self.data, self.slices = torch.load(self.processed_paths[self.file_idx], weights_only=False)
+        
+        if self.stage == "test" and length is not None:
+            for k in self.slices.keys() :
+                self.slices[k] = self.slices[k][:length]
 
     @property
     def processed_dir(self):
@@ -212,7 +217,8 @@ class FP2MolDataModule(MolecularDataModule):
         self._root_path = os.path.join(cfg.general.parent_dir, self.datadir, self.dataset_name)
         datasets = {'train': FP2MolDataset(stage='train', root=self._root_path, filter_dataset=self.filter_dataset, morgan_r=cfg.dataset.morgan_r, morgan_nBits=cfg.dataset.morgan_nbits, dataset=cfg.dataset.dataset),
                     'val': FP2MolDataset(stage='val', root=self._root_path, filter_dataset=self.filter_dataset, morgan_r=cfg.dataset.morgan_r, morgan_nBits=cfg.dataset.morgan_nbits, dataset=cfg.dataset.dataset),
-                    'test': FP2MolDataset(stage='val', root=self._root_path, filter_dataset=self.filter_dataset, morgan_r=cfg.dataset.morgan_r, morgan_nBits=cfg.dataset.morgan_nbits, dataset=cfg.dataset.dataset)}
+                    'test': FP2MolDataset(stage='test', root=self._root_path, filter_dataset=self.filter_dataset, morgan_r=cfg.dataset.morgan_r, morgan_nBits=cfg.dataset.morgan_nbits, dataset=cfg.dataset.dataset, length=cfg.general.num_test_samples)}
+                    # 'test': FP2MolDataset(stage='val', root=self._root_path, filter_dataset=self.filter_dataset, morgan_r=cfg.dataset.morgan_r, morgan_nBits=cfg.dataset.morgan_nbits, dataset=cfg.dataset.dataset)}
         super().__init__(cfg, datasets)
 
 

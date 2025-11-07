@@ -19,7 +19,7 @@ class MolecularVisualization:
         node_list: the nodes of a batch of nodes (bs x n)
         adjacency_matrix: the adjacency_matrix of the molecule (bs x n x n)
         """
-        # dictionary to map integer value to the char of atom
+        # list of atoms to map integer value to the char of atom
         atom_decoder = self.dataset_infos.atom_decoder
 
         # create empty editable mol object

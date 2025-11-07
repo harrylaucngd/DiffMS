@@ -1,0 +1,17 @@
+name: /mnt/home/nnengkai/DiffMS/env
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - rdkit=2024.9.4
+  - python=3.9
+  - selfies
+  - sentencepiece=0.1.95
+  - ca-certificates
+  - certifi
+  - openssl
+  - tensorboard
+  - ipykernel
+  - pip
+  - cuda-toolkit=12.6
+prefix: /mnt/home/nnengkai/DiffMS/env

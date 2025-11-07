@@ -2,14 +2,8 @@ import numpy as np
 import torch
 import re
 import wandb
-try:
-    from rdkit import Chem
-    print("Found rdkit, all good")
-except ModuleNotFoundError as e:
-    use_rdkit = False
-    from warnings import warn
-    warn("Didn't find rdkit, this will fail")
-    assert use_rdkit, "Didn't find rdkit"
+
+from rdkit import Chem
 
 
 allowed_bonds = {'H': 1, 'C': 4, 'N': 3, 'O': 2, 'F': 1, 'B': 3, 'Al': 3, 'Si': 4, 'P': [3, 5],

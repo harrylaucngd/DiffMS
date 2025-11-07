@@ -267,8 +267,7 @@ class Spec2MolDenoisingDiffusion(pl.LightningModule):
         self.val_sim_metrics.reset()
         self.val_validity.reset()
         self.val_CE.reset()
-        if self.global_rank == 0:
-            self.val_counter += 1
+        self.val_counter += 1
 
     def validation_step(self, batch, i):
         output, aux = self.encoder(batch)

@@ -13,24 +13,27 @@ from rdkit import Chem
 from rdkit.Chem import AllChem
 from tqdm import tqdm
 
-from models.transformer_model import GraphTransformer, GraphTransformerV2, GraphTransformerV3, GraphTransformerV4
+from models.transformer_model import GraphTransformer, GraphTransformerV2
 from diffusion.noise_schedule import DiscreteUniformTransition, PredefinedNoiseScheduleDiscrete,\
     MarginalUniformTransition
 from src.diffusion import diffusion_utils
 from metrics.train_metrics import TrainLossDiscrete, CrossEntropyMetric
 from metrics.abstract_metrics import SumExceptBatchMetric, SumExceptBatchKL, NLL
-from src.metrics.diffms_metrics import K_ACC_Collection, K_SimilarityCollection, Validity
+from src.metrics.diffms_metrics import K_ACC_Collection, K_SimilarityCollection, Validity, ConnectedComponents, Diversity
 from src import utils
 
 
 class FP2MolDenoisingDiffusion(pl.LightningModule):
     def __init__(self, cfg, dataset_infos, train_metrics, visualization_tools, extra_features,
-                 domain_features):
+                 domain_features, **kwargs):
         super().__init__()
 
         input_dims = dataset_infos.input_dims
         output_dims = dataset_infos.output_dims
         nodes_dist = dataset_infos.nodes_dist
+        
+        # Nigel's mod (to load non-lightning ckpts)
+        pl.LightningModule.strict_loading = False
 
         self.cfg = cfg
         self.name = cfg.general.name
@@ -61,7 +64,6 @@ class FP2MolDenoisingDiffusion(pl.LightningModule):
         self.val_validity = Validity()
         self.val_CE = CrossEntropyMetric()
 
-
         self.test_nll = NLL()
         self.test_X_kl = SumExceptBatchKL()
         self.test_E_kl = SumExceptBatchKL()
@@ -71,6 +73,13 @@ class FP2MolDenoisingDiffusion(pl.LightningModule):
         self.test_sim_metrics = K_SimilarityCollection(list(range(1, self.test_num_samples + 1)))
         self.test_validity = Validity()
         self.test_CE = CrossEntropyMetric()
+        
+        # --------------- Nigel's metrics ---------------
+        self.val_cc = ConnectedComponents()
+        self.test_cc = ConnectedComponents()
+        self.val_diversity = Diversity()
+        self.test_diversity = Diversity()
+        # ---------------------------------------------
 
         self.train_metrics = train_metrics
 
@@ -101,33 +110,6 @@ class FP2MolDenoisingDiffusion(pl.LightningModule):
                 y_encoder_num_layers=cfg.model.graph_tf_y_transformer_n_layers,
                 y_encoder_dropout=cfg.model.graph_tf_y_transformer_dropout,         
             )
-        elif self.cfg.model.model == 'graph_tf_v3':
-            self.model = GraphTransformerV3(
-                n_layers=cfg.model.n_layers,
-                input_dims=input_dims,
-                hidden_mlp_dims=cfg.model.hidden_mlp_dims,
-                hidden_dims=cfg.model.hidden_dims,
-                output_dims=output_dims,
-                act_fn_in=nn.ReLU(),
-                act_fn_out=nn.ReLU(),
-                y_encoder_fp_dim=cfg.dataset.morgan_nbits,
-                y_encoder_n_heads=cfg.model.graph_tf_y_transformer_n_heads,
-                y_encoder_transformer_ff_dim=cfg.model.graph_tf_y_transformer_ff_dim,
-                y_encoder_num_layers=cfg.model.graph_tf_y_transformer_n_layers,
-                y_encoder_dropout=cfg.model.graph_tf_y_transformer_dropout,         
-            )
-        elif self.cfg.model.model == 'graph_tf_v4':
-            self.model = GraphTransformerV4(
-                n_layers=cfg.model.n_layers,
-                input_dims=input_dims,
-                hidden_mlp_dims=cfg.model.hidden_mlp_dims,
-                hidden_dims=cfg.model.hidden_dims,
-                output_dims=output_dims,
-                act_fn_in=nn.ReLU(),
-                act_fn_out=nn.ReLU()
-            )
-        else:
-            raise ValueError(f"Unknown model type {self.cfg.model.model}")
         
         self.noise_schedule = PredefinedNoiseScheduleDiscrete(cfg.model.diffusion_noise_schedule, timesteps=cfg.model.diffusion_steps)
         self.denoise_nodes = getattr(cfg.dataset, 'denoise_nodes', True)
@@ -159,10 +141,13 @@ class FP2MolDenoisingDiffusion(pl.LightningModule):
         self.log_every_steps = cfg.general.log_every_steps
         self.best_val_nll = 1e8
         self.val_counter = 1
-
-        logging.info(f"Finished initializing FP2MolDenoisingDiffusion on GPU {self.device}")
+        
+        self.kwargs = kwargs
 
     def training_step(self, data, i):
+        if data.edge_index.numel() == 0:
+            logging.info("Found a batch with no edges. Skipping.")
+            return
         dense_data, node_mask = utils.to_dense(data.x, data.edge_index, data.edge_attr, data.batch)
         dense_data = dense_data.mask(node_mask)
         X, E = dense_data.X, dense_data.E
@@ -185,6 +170,8 @@ class FP2MolDenoisingDiffusion(pl.LightningModule):
         elif self.cfg.train.scheduler == 'one_cycle':
             opt = torch.optim.AdamW(self.parameters(), lr=self.cfg.train.lr, amsgrad=True, weight_decay=self.cfg.train.weight_decay)
             stepping_batches = self.trainer.estimated_stepping_batches
+            # stepping_batches = self.kwargs["steps_per_epoch"]
+            print(f"Stepping batches: {stepping_batches}")
             scheduler = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=self.cfg.train.lr, total_steps=stepping_batches, pct_start=self.cfg.train.pct_start)
             lr_scheduler = {
                 'scheduler': scheduler,
@@ -198,9 +185,8 @@ class FP2MolDenoisingDiffusion(pl.LightningModule):
             raise ValueError('Unknown Scheduler')
 
     def on_fit_start(self) -> None:
-        if self.global_rank == 0:
-            logging.info(f"Size of the input features: X-{self.Xdim}, E-{self.Edim}, y-{self.ydim}")
         self.train_iterations = len(self.trainer.datamodule.train_dataloader())
+        logging.info(f"Size of the input features: X-{self.Xdim}, E-{self.Edim}, y-{self.ydim}")
         
     def on_train_epoch_start(self) -> None:
         self.start_epoch_time = time.time()
@@ -220,8 +206,7 @@ class FP2MolDenoisingDiffusion(pl.LightningModule):
             to_log[f"train_epoch/{key}"] = value
 
         self.log_dict(to_log, sync_dist=True)
-        if self.global_rank == 0:
-            logging.info(f"Epoch {self.current_epoch}: X_CE: {to_log['train_epoch/x_CE']:.2f} -- E_CE: {to_log['train_epoch/E_CE']:.2f} -- time: {to_log['train_epoch/time']:.2f}")
+        logging.info(f"Epoch {self.current_epoch}: X_CE: {to_log['train_epoch/x_CE']:.2f} -- E_CE: {to_log['train_epoch/E_CE']:.2f} -- time: {to_log['train_epoch/time']:.2f}")
 
     def on_validation_epoch_start(self) -> None:
         self.val_nll.reset()
@@ -233,8 +218,10 @@ class FP2MolDenoisingDiffusion(pl.LightningModule):
         self.val_sim_metrics.reset()
         self.val_validity.reset()
         self.val_CE.reset()
-        if self.global_rank == 0:
-            self.val_counter += 1
+        self.val_counter += 1
+        
+        self.val_cc.reset()
+        self.val_diversity.reset()
 
     def validation_step(self, data, i):
         dense_data, node_mask = utils.to_dense(data.x, data.edge_index, data.edge_attr, data.batch)
@@ -257,7 +244,7 @@ class FP2MolDenoisingDiffusion(pl.LightningModule):
 
         self.val_CE(flat_pred_E, flat_true_E)
 
-        if self.val_counter % self.cfg.general.sample_every_val == 0:
+        if self.val_counter % self.cfg.general.sample_every_val == 0 and i < 5:
             true_mols = [Chem.inchi.MolFromInchi(data.get_example(idx).inchi) for idx in range(len(data))] # Is this correct?
             predicted_mols = [list() for _ in range(len(data))]
             for _ in range(self.val_num_samples):
@@ -268,6 +255,8 @@ class FP2MolDenoisingDiffusion(pl.LightningModule):
                 self.val_k_acc.update(predicted_mols[idx], true_mols[idx])
                 self.val_sim_metrics.update(predicted_mols[idx], true_mols[idx])
                 self.val_validity.update(predicted_mols[idx])
+                self.val_cc.update(predicted_mols[idx])
+                self.diversity.update(predicted_mols[idx], true_mols[idx])
 
         return {'loss': nll}
 
@@ -296,25 +285,24 @@ class FP2MolDenoisingDiffusion(pl.LightningModule):
             for key, value in self.val_sim_metrics.compute().items():
                 log_dict[f"val/{key}"] = value
             log_dict["val/validity"] = self.val_validity.compute()
+            log_dict["val/connected_components"] = self.val_cc.compute()
+            log_dict["val/diversity"] = self.val_diversity.compute()
 
         self.log_dict(log_dict, sync_dist=True)
+        logging.info(f"Epoch {self.current_epoch}: Val NLL {metrics[0] :.2f} -- Val Atom type KL: {metrics[1] :.2f} -- Val Edge type KL: {metrics[2] :.2f} -- Val Edge type logp: {metrics[4] :.2f} -- Val Edge type CE: {metrics[5] :.2f}")
 
-        if self.global_rank == 0:
-            logging.info(f"Epoch {self.current_epoch}: Val NLL {metrics[0] :.2f} -- Val Atom type KL: {metrics[1] :.2f} -- Val Edge type KL: {metrics[2] :.2f} -- Val Edge type logp: {metrics[4] :.2f} -- Val Edge type CE: {metrics[5] :.2f}")
+        val_nll = metrics[0]
+        if val_nll < self.best_val_nll:
+            self.best_val_nll = val_nll
+        logging.info(f"Val NLL: {val_nll :.4f} \t Best Val NLL:  {self.best_val_nll}")
 
-            val_nll = metrics[0]
-            if val_nll < self.best_val_nll:
-                self.best_val_nll = val_nll
-            logging.info(f"Val NLL: {val_nll :.4f} \t Best Val NLL:  {self.best_val_nll}")
-
-            # save self.model to models/graph_transformer_{epoch}.pt
-            torch.save(self.model.state_dict(), f"models/graph_transformer_{self.current_epoch}.pt")
-            with open(f"models/graph_transformer_{self.current_epoch}.pkl", "wb") as f:
-                pickle.dump(self.model, f)
+        # save self.model to models/graph_transformer_{epoch}.pt
+        torch.save(self.model.state_dict(), f"models/graph_transformer_{self.current_epoch}.pt")
+        with open(f"models/graph_transformer_{self.current_epoch}.pkl", "wb") as f:
+            pickle.dump(self.model, f)
 
     def on_test_epoch_start(self) -> None:
-        if self.global_rank == 0:
-            logging.info("Starting test...")
+        logging.info("Starting test...")
         self.test_nll.reset()
         self.test_X_kl.reset()
         self.test_E_kl.reset()
@@ -324,6 +312,9 @@ class FP2MolDenoisingDiffusion(pl.LightningModule):
         self.test_sim_metrics.reset()
         self.test_validity.reset()
         self.test_CE.reset()
+        
+        self.test_cc.reset()
+        self.test_diversity.reset()
              
 
     def test_step(self, data, i):
@@ -346,21 +337,34 @@ class FP2MolDenoisingDiffusion(pl.LightningModule):
 
         self.test_CE(flat_pred_E, flat_true_E)
 
-        true_mols = [Chem.inchi.MolFromInchi(data.get_example(idx).inchi) for idx in range(len(data))] # Is this correct?
-        predicted_mols = [list() for _ in range(len(data))]
-        for _ in range(self.test_num_samples):
-            for idx, mol in enumerate(self.sample_batch(data)):
-                predicted_mols[idx].append(mol)
-
-        with open(f"preds/{self.name}_rank_{self.global_rank}_pred_{i}.pkl", "wb") as f:
-            pickle.dump(predicted_mols, f)
-        with open(f"preds/{self.name}_rank_{self.global_rank}_true_{i}.pkl", "wb") as f:
-            pickle.dump(true_mols, f)
+        true_filename = f"preds/{self.name}_true_{i}.pkl"
+        if os.path.exists(true_filename):
+            with open(true_filename, "rb") as f:
+                true_mols = pickle.load(f)
+        else:
+            true_mols = [Chem.inchi.MolFromInchi(data.get_example(idx).inchi) for idx in range(len(data))] # Is this correct?
+            with open(true_filename, "wb") as f:
+                pickle.dump(true_mols, f)
         
-        for idx in range(len(data)):
+        pred_filename = f"preds/{self.name}_pred_{i}.pkl"
+        if os.path.exists(pred_filename):
+            with open(pred_filename, "rb") as f:
+                predicted_mols = pickle.load(f)
+        else:
+            predicted_mols = [list() for _ in range(len(data))]
+            for _ in range(self.test_num_samples):
+                for idx, mol in enumerate(self.sample_batch(data)):
+                    predicted_mols[idx].append(mol)
+            with open(pred_filename, "wb") as f:
+                pickle.dump(predicted_mols, f)
+
+        
+        for idx in range(len(data)): # WARNING: THESE METRICS MAY FAIL ON MULTI-GPU
             self.test_k_acc.update(predicted_mols[idx], true_mols[idx])
             self.test_sim_metrics.update(predicted_mols[idx], true_mols[idx])
             self.test_validity.update(predicted_mols[idx])
+            self.test_cc.update(predicted_mols[idx])
+            self.test_diversity.update(predicted_mols[idx], true_mols[idx])
 
         return {'loss': nll}
 
@@ -385,8 +389,7 @@ class FP2MolDenoisingDiffusion(pl.LightningModule):
         }
 
         self.log_dict(log_dict, sync_dist=True)
-        if self.global_rank == 0:
-            logging.info(f"Epoch {self.current_epoch}: Test NLL {metrics[0] :.2f} -- Test Atom type KL {metrics[1] :.2f} -- Test Edge type KL: {metrics[2] :.2f} -- Test Edge type logp: {metrics[3] :.2f} -- Test Edge type CE: {metrics[5] :.2f}")
+        logging.info(f"Epoch {self.current_epoch}: Test NLL {metrics[0] :.2f} -- Test Atom type KL {metrics[1] :.2f} -- Test Edge type KL: {metrics[2] :.2f} -- Test Edge type logp: {metrics[3] :.2f} -- Test Edge type CE: {metrics[5] :.2f}")
 
         log_dict = {}
         for key, value in self.test_k_acc.compute().items():
@@ -394,6 +397,8 @@ class FP2MolDenoisingDiffusion(pl.LightningModule):
         for key, value in self.test_sim_metrics.compute().items():
             log_dict[f"test/{key}"] = value
         log_dict["test/validity"] = self.test_validity.compute()
+        log_dict["test/connectedcomponents"] = self.test_cc.compute()
+        log_dict["test/diversity"] = self.test_diversity.compute()
 
         self.log_dict(log_dict, sync_dist=True)        
         
@@ -584,7 +589,7 @@ class FP2MolDenoisingDiffusion(pl.LightningModule):
         return self.model(X, E, y, node_mask)
     
     @torch.no_grad()
-    def sample_batch(self, batch: Batch) -> list[Chem.Mol]:
+    def sample_batch(self, batch: Batch) -> Batch:
         dense_data, node_mask = utils.to_dense(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
 
         z_T = diffusion_utils.sample_discrete_feature_noise(limit_dist=self.limit_dist, node_mask=node_mask)
