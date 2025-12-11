@@ -25,3 +25,5 @@ log_every_steps: 50
 
 evaluate_all_checkpoints: False
 checkpoint_strategy: 'last'
+encoder_eval_only: False
+encoder_eval_threshold: 0.5

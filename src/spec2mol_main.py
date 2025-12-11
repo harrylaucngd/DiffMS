@@ -135,6 +135,54 @@ def apply_decoder_finetuning(model, strategy):
     else:
         raise NotImplementedError(f'Unknown Finetune Strategy: {strategy}')
 
+ENCODER_SKIP_BATCH_KEYS = {"graph", "mols", "matched", "spec_indices", "mol_indices"}
+
+def _prepare_encoder_inputs(batch, device):
+    encoder_inputs = {}
+    for key, value in batch.items():
+        if key in ENCODER_SKIP_BATCH_KEYS:
+            continue
+        if torch.is_tensor(value):
+            encoder_inputs[key] = value.to(device)
+        else:
+            encoder_inputs[key] = value
+    return encoder_inputs
+
+def run_encoder_eval(cfg, datamodule, model):
+    logging.info("Starting encoder-only evaluation on the test split.")
+    use_gpu = cfg.general.gpus > 0 and torch.cuda.is_available()
+    device = torch.device('cuda' if use_gpu else 'cpu')
+    encoder = model.encoder.to(device)
+    encoder.eval()
+
+    threshold = getattr(cfg.general, "encoder_eval_threshold", 0.5)
+    test_loader = datamodule.test_dataloader()
+
+    total = 0
+    tanimoto_sum = 0.0
+
+    with torch.no_grad():
+        for batch in test_loader:
+            if "mols" not in batch:
+                raise ValueError("Batch is missing 'mols' fingerprints required for encoder evaluation.")
+            gt_fp = (batch["mols"].to(device) > 0.5)
+            encoder_inputs = _prepare_encoder_inputs(batch, device)
+
+            preds, _ = encoder(encoder_inputs)
+            pred_bits = preds >= threshold
+
+            intersection = torch.logical_and(pred_bits, gt_fp).sum(dim=1).float()
+            raw_union = torch.logical_or(pred_bits, gt_fp).sum(dim=1).float()
+            tanimoto = intersection / torch.clamp(raw_union, min=1.0)
+            tanimoto = torch.where(raw_union == 0, torch.ones_like(tanimoto), tanimoto)
+
+            tanimoto_sum += tanimoto.sum().item()
+            total += tanimoto.numel()
+
+    average = tanimoto_sum / total if total > 0 else 0.0
+    logging.info(f"Encoder-only evaluation complete. Average Tanimoto similarity: {average:.4f}")
+    return average
+
 def load_weights(model, path):
     """
     Loads only the weights from a checkpoint file into the model without loading the full Lightning module.
@@ -226,6 +274,17 @@ def main(cfg: DictConfig):
 
     model = Spec2MolDenoisingDiffusion(cfg=cfg, **model_kwargs)
 
+    apply_encoder_finetuning(model, cfg.general.encoder_finetune_strategy)
+    apply_decoder_finetuning(model, cfg.general.decoder_finetune_strategy)
+
+    if cfg.general.load_weights is not None:
+        logging.info(f"Loading weights from {cfg.general.load_weights}")
+        model = load_weights(model, cfg.general.load_weights)
+
+    if cfg.general.encoder_eval_only:
+        run_encoder_eval(cfg, datamodule, model)
+        return
+
     callbacks = []
     callbacks.append(LearningRateMonitor(logging_interval='step'))
     if cfg.train.save_model: # TODO: More advanced checkpointing
@@ -266,10 +325,6 @@ def main(cfg: DictConfig):
 
     apply_encoder_finetuning(model, cfg.general.encoder_finetune_strategy)
     apply_decoder_finetuning(model, cfg.general.decoder_finetune_strategy)
-
-    if cfg.general.load_weights is not None:
-        logging.info(f"Loading weights from {cfg.general.load_weights}")
-        model = load_weights(model, cfg.general.load_weights)
 
     if not cfg.general.test_only:
         trainer.fit(model, datamodule=datamodule, ckpt_path=cfg.general.resume)
